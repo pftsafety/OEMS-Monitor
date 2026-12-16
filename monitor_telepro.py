@@ -73,17 +73,29 @@ def load_system_state():
                 data = json.load(f)
                 return {
                     "offline": bool(data.get("offline", False)),
-                    "offline_since": data.get("offline_since")
+                    "offline_since": data.get("offline_since"),
+                    "offline_alerted": bool(data.get("offline_alerted", False)),
+                    "active_errors": list(data.get("active_errors", []))
                 }
         except Exception as e:
             print(f"Could not read state file: {e}")
-    return {"offline": False, "offline_since": None}
+    return {
+        "offline": False,
+        "offline_since": None,
+        "offline_alerted": False,
+        "active_errors": []
+    }
 
 
-def save_system_state(is_offline, offline_since=None):
+def save_system_state(is_offline, offline_since=None, offline_alerted=False, active_errors=None):
     try:
         with open(STATE_FILE, "w") as f:
-            json.dump({"offline": is_offline, "offline_since": offline_since}, f)
+            json.dump({
+                "offline": is_offline,
+                "offline_since": offline_since,
+                "offline_alerted": offline_alerted,
+                "active_errors": sorted(set(active_errors or []))
+            }, f)
     except Exception as e:
         print(f"Could not save state file: {e}")
 
@@ -433,12 +445,18 @@ def authenticate(context, page):
 def check_dashboard():
     check_secrets_status()
     prev_state = load_system_state()
-    limit_alerts = []
-    system_alerts = []
+    prev_errors = set(prev_state.get("active_errors", []))
+
+    limit_issues = []   # list of (error_key, html_message)
+    system_issues = []  # list of (error_key, html_message)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context(viewport={"width": 1920, "height": 1080})
+        context = browser.new_context(
+            viewport={"width": 1920, "height": 1080},
+            timezone_id="Asia/Kolkata",
+            locale="en-IN"
+        )
         page = context.new_page()
 
         if not authenticate(context, page):
@@ -457,9 +475,15 @@ def check_dashboard():
                 val = float(match.group(1))
                 print(f"{param}: {val}")
                 if "min" in bounds and val < bounds["min"]:
-                    limit_alerts.append(f"<b>{param}</b> is BELOW limit: {val} <i>(Min allowed: {bounds['min']})</i>")
+                    limit_issues.append((
+                        f"limit_{param}_min",
+                        f"<b>{param}</b> is BELOW limit: {val} <i>(Min allowed: {bounds['min']})</i>"
+                    ))
                 if "max" in bounds and val > bounds["max"]:
-                    limit_alerts.append(f"<b>{param}</b> EXCEEDED limit: {val} <i>(Max allowed: {bounds['max']})</i>")
+                    limit_issues.append((
+                        f"limit_{param}_max",
+                        f"<b>{param}</b> EXCEEDED limit: {val} <i>(Max allowed: {bounds['max']})</i>"
+                    ))
             else:
                 print(f"Warning: Could not parse {param} from text.")
 
@@ -478,9 +502,15 @@ def check_dashboard():
         iot_offline = "IoT: Online" not in body_text
         if iot_offline:
             if latest_ts_formatted:
-                system_alerts.append(f"IoT Device Status is <b>OFFLINE</b> since <b>{latest_ts_formatted}</b>.")
+                system_issues.append((
+                    "iot_offline",
+                    f"IoT Device Status is <b>OFFLINE</b> since <b>{latest_ts_formatted}</b>."
+                ))
             else:
-                system_alerts.append("IoT Device Status is <b>OFFLINE</b>.")
+                system_issues.append((
+                    "iot_offline",
+                    "IoT Device Status is <b>OFFLINE</b>."
+                ))
 
         # 4. Check CPCB/KSPCB Transmission (Exact Line Crop Check)
         cpcb_ok, cpcb_info = check_board_status(page, "CPCB:")
@@ -489,50 +519,90 @@ def check_dashboard():
         print(f"KSPCB Status: {'OK' if kspcb_ok else 'FAILED'} | {kspcb_info}")
 
         if not cpcb_ok:
-            system_alerts.append("Data NOT sending to <b>CPCB</b> (Red X / Transmission Failed)")
+            system_issues.append((
+                "cpcb_fail",
+                "Data NOT sending to <b>CPCB</b> (Red X / Transmission Failed)"
+            ))
         if not kspcb_ok:
-            system_alerts.append("Data NOT sending to <b>KSPCB</b> (Red X / Transmission Failed)")
+            system_issues.append((
+                "kspcb_fail",
+                "Data NOT sending to <b>KSPCB</b> (Red X / Transmission Failed)"
+            ))
 
         # 5. Check Data Freshness (5-min update cycle -> 12-min threshold)
         data_stale = False
         if latest_ts_formatted is not None:
             if delay_mins > MAX_DATA_DELAY_MINUTES:
                 data_stale = True
-                system_alerts.append(
+                system_issues.append((
+                    "data_stale",
                     f"System is offline since <b>{latest_ts_formatted}</b> ({int(delay_mins)} mins ago, exceeding {MAX_DATA_DELAY_MINUTES}m limit)."
-                )
+                ))
         else:
             data_stale = True
-            system_alerts.append("Could not find a valid data timestamp on the dashboard.")
+            system_issues.append((
+                "timestamp_missing",
+                "Could not find a valid data timestamp on the dashboard."
+            ))
 
         browser.close()
 
     checked_at = datetime.now(IST).strftime("%d-%b-%Y %I:%M:%S %p IST")
     is_currently_offline = iot_offline or data_stale
 
-    # 6. Track Offline -> Online Recovery State
+    # 6. Confirm Errors Across Consecutive 15-Min Checks
+    current_error_keys = [k for k, _ in (limit_issues + system_issues)]
+    confirmed_limit_alerts = []
+    confirmed_system_alerts = []
+    pending_error_keys = []
+
+    for key, msg in limit_issues:
+        if key in prev_errors:
+            confirmed_limit_alerts.append(msg)
+        else:
+            pending_error_keys.append(key)
+
+    for key, msg in system_issues:
+        if key in prev_errors:
+            confirmed_system_alerts.append(msg)
+        else:
+            pending_error_keys.append(key)
+
+    if pending_error_keys:
+        print(f"\nPending errors (1st detection - waiting for next 15-min check to confirm): {', '.join(pending_error_keys)}")
+
+    offline_keys = {"iot_offline", "data_stale", "timestamp_missing"}
+    offline_confirmed_now = any(k in prev_errors for k in current_error_keys if k in offline_keys)
+
+    # 7. Track Offline -> Online Recovery State (Recovery only alerts if Offline alert was sent)
     if is_currently_offline:
         recorded_since = prev_state.get("offline_since") or latest_ts_formatted or checked_at
-        save_system_state(True, recorded_since)
+        offline_alerted = prev_state.get("offline_alerted", False) or offline_confirmed_now
+        save_system_state(True, recorded_since, offline_alerted, current_error_keys)
     else:
-        if prev_state.get("offline"):
+        if prev_state.get("offline") and prev_state.get("offline_alerted"):
             print("\nSystem recovered! Sending Back Online alert...")
             send_online_recovery_alert(
                 prev_state.get("offline_since"),
                 latest_ts_formatted or checked_at,
                 checked_at
             )
-        save_system_state(False, None)
+        elif prev_state.get("offline"):
+            print("\nTransient offline blip recovered before confirmation. Skipping Back Online alert.")
+        save_system_state(False, None, False, current_error_keys)
 
-    # Determine Dynamic Subject Line for Active Alerts
-    if limit_alerts and system_alerts:
+    # Determine Dynamic Subject Line for Confirmed Alerts Only
+    if confirmed_limit_alerts and confirmed_system_alerts:
         final_subject = "Parameter Limits Exceeded & Data Transmission Failure"
-    elif limit_alerts:
+    elif confirmed_limit_alerts:
         final_subject = "Parameter Limit Exceeded"
-    elif system_alerts:
+    elif confirmed_system_alerts:
         final_subject = "Data Transmission & Delay Failure"
     else:
-        print("\nAll parameters normal and transmitting on schedule.")
+        if pending_error_keys:
+            print("No confirmed alerts yet. Will alert if the same error persists in 15 minutes.")
+        else:
+            print("\nAll parameters normal and transmitting on schedule.")
         return
 
     # Build the HTML Email Body
@@ -541,18 +611,18 @@ def check_dashboard():
       <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; border: 1px solid #ddd; border-top: 5px solid #d9534f; border-radius: 5px;">
         <div style="padding: 20px;">
             <h2 style="color: #d9534f; margin-top: 0; border-bottom: 2px solid #eee; padding-bottom: 10px;">⚠️ URGENT: TelePro ETP Alert</h2>
-            <p>The automated monitoring system has detected issues on <b>TelePro (Site OD23KL03233_Effluent_HLLONLINE)</b>.</p>
+            <p>The automated monitoring system has confirmed recurring issues on <b>TelePro (Site OD23KL03233_Effluent_HLLONLINE)</b> across consecutive 15-minute checks.</p>
     """
 
-    if limit_alerts:
+    if confirmed_limit_alerts:
         html_content += "<h3 style='color: #d9534f; margin-bottom: 5px;'>📊 Parameter Limit Violations:</h3><ul style='margin-top: 5px; background: #fff3f3; padding: 15px 30px; border-radius: 5px;'>"
-        for a in limit_alerts:
+        for a in confirmed_limit_alerts:
             html_content += f"<li style='margin-bottom: 5px;'>{a}</li>"
         html_content += "</ul>"
 
-    if system_alerts:
+    if confirmed_system_alerts:
         html_content += "<h3 style='color: #f0ad4e; margin-bottom: 5px;'>📡 Transmission & System Issues:</h3><ul style='margin-top: 5px; background: #fff8eb; padding: 15px 30px; border-radius: 5px;'>"
-        for a in system_alerts:
+        for a in confirmed_system_alerts:
             html_content += f"<li style='margin-bottom: 5px;'>{a}</li>"
         html_content += "</ul>"
 
@@ -567,13 +637,13 @@ def check_dashboard():
     </html>
     """
 
-    plain_text = "TelePro ETP Alerts Detected:\n\n"
-    for a in limit_alerts + system_alerts:
+    plain_text = "TelePro ETP Confirmed Alerts Detected:\n\n"
+    for a in confirmed_limit_alerts + confirmed_system_alerts:
         plain_text += f"- {strip_html(a)}\n"
 
     # Dispatch Both HTML Email & Telegram Alert
     send_html_alert(final_subject, html_content, plain_text)
-    send_telegram_alert(final_subject, limit_alerts, system_alerts, checked_at)
+    send_telegram_alert(final_subject, confirmed_limit_alerts, confirmed_system_alerts, checked_at)
 
 
 if __name__ == "__main__":
